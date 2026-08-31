@@ -1,6 +1,8 @@
 import dotenv from "dotenv";
 import express from "express";
 import qrcodeTerminal from "qrcode-terminal";
+import qrcode from "qrcode";
+import { promises as fs } from "fs";
 import pino from "pino";
 
 dotenv.config();
@@ -20,6 +22,10 @@ if (!API_TOKEN) {
 
 let sock = null;
 let connectionStatus = "starting";
+let latestQr = null;
+let restartingSocket = false;
+
+const QR_PATH = process.env.VERCEL ? "/tmp/qr.png" : "./qr.png";
 
 async function startSocket() {
     // @whiskeysockets/baileys is ESM-only ("type": "module"); require()-ing it
@@ -49,6 +55,12 @@ async function startSocket() {
 
         if (qr) {
             connectionStatus = "awaiting_qr_scan";
+            latestQr = qr;
+            qrcode
+                .toFile(QR_PATH, qr)
+                .catch((err) =>
+                    console.warn("Could not save QR file:", err.message),
+                );
             console.log(
                 "\nScan this QR code from WhatsApp > Linked Devices > Link a Device:\n",
             );
@@ -57,6 +69,8 @@ async function startSocket() {
 
         if (connection === "open") {
             connectionStatus = "connected";
+            latestQr = null;
+            fs.unlink(QR_PATH).catch(() => {});
             console.log("WhatsApp connected.");
         }
 
@@ -75,6 +89,16 @@ async function startSocket() {
                 console.log(
                     `Session logged out. Delete "${AUTH_DIR}" and restart this service to re-link a number.`,
                 );
+
+                 fs.rm(AUTH_DIR, { recursive: true, force: true })
+
+                    .catch((err) =>
+
+                        console.error("Failed to clear auth dir", err),
+
+                    )
+
+                    .finally(() => startSocket());
             } else {
                 console.log("Reconnecting...");
                 startSocket();
@@ -88,8 +112,47 @@ startSocket().catch((err) => {
     process.exit(1);
 });
 
+// Kicks the socket awake when it's sitting disconnected with no QR to show,
+// e.g. after an expired QR closed the connection without a fresh one following.
+function maybeRestartSocket() {
+    if (connectionStatus === "disconnected" && !restartingSocket) {
+        restartingSocket = true;
+        startSocket()
+            .catch((err) =>
+                console.error("Failed to re-establish WhatsApp socket", err),
+            )
+            .finally(() => {
+                restartingSocket = false;
+            });
+    }
+}
+
 const app = express();
 app.use(express.json({ limit: "20mb" }));
+
+// The React frontend runs on its own origin (different dev port, and likely
+// a different host in production), so cross-origin requests need explicit
+// CORS headers. The Authorization header also forces a preflight OPTIONS.
+app.use((req, res, next) => {
+    const origin = req.headers.origin;
+
+    if (origin) {
+        res.setHeader("Access-Control-Allow-Origin", origin);
+        res.setHeader("Vary", "Origin");
+    }
+
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.setHeader(
+        "Access-Control-Allow-Headers",
+        "Authorization, Content-Type",
+    );
+
+    if (req.method === "OPTIONS") {
+        return res.sendStatus(204);
+    }
+
+    next();
+});
 
 function requireAuth(req, res, next) {
     if (!API_TOKEN) {
@@ -118,6 +181,65 @@ function requireConnected(req, res, next) {
 
 app.get("/status", requireAuth, (req, res) => {
     res.json({ status: connectionStatus });
+});
+
+// Serves an auto-refreshing page showing the WhatsApp QR code.
+// Navigate here in a browser to link a new device.
+app.get("/qr", requireAuth, async (req, res) => {
+    res.setHeader("Content-Type", "text/html");
+
+    if (connectionStatus === "connected") {
+        return res.send(
+            `<!DOCTYPE html><html><body style="font-family:sans-serif;text-align:center;padding:2rem">
+            <h2>&#x2705; WhatsApp is connected</h2>
+            <p>No QR code needed — the session is active.</p>
+            </body></html>`,
+        );
+    }
+
+    if (!latestQr) {
+        maybeRestartSocket();
+
+        return res.send(
+            `<!DOCTYPE html><html><head><meta http-equiv="refresh" content="3"></head>
+            <body style="font-family:sans-serif;text-align:center;padding:2rem">
+            <h2>&#x23F3; Waiting for QR code&hellip;</h2>
+            <p>The WhatsApp socket is starting. This page refreshes every 3 seconds.</p>
+            </body></html>`,
+        );
+    }
+
+    try {
+        const dataUrl = await qrcode.toDataURL(latestQr, { scale: 6 });
+        return res.send(
+            `<!DOCTYPE html><html><head><meta http-equiv="refresh" content="30"></head>
+            <body style="font-family:sans-serif;text-align:center;padding:2rem">
+            <h2>Scan with WhatsApp &rarr; Linked Devices &rarr; Link a Device</h2>
+            <img src="${dataUrl}" alt="WhatsApp QR code" style="max-width:320px">
+            <p style="color:#888;font-size:.85rem">Page auto-refreshes every 30&nbsp;s. QR codes expire after ~60&nbsp;s.</p>
+            </body></html>`,
+        );
+    } catch (err) {
+        console.error("Failed to generate QR data URL", err);
+        return res.status(500).send("Failed to render QR code.");
+    }
+});
+
+// JSON version of /qr for the React dashboard to poll: returns the current
+// connection status and, when available, a QR code as a data URL.
+app.get("/api/qr-status", requireAuth, async (req, res) => {
+    if (!latestQr) {
+        maybeRestartSocket();
+        return res.json({ status: connectionStatus, qrDataUrl: null });
+    }
+
+    try {
+        const qrDataUrl = await qrcode.toDataURL(latestQr, { scale: 6 });
+        res.json({ status: connectionStatus, qrDataUrl });
+    } catch (err) {
+        console.error("Failed to generate QR data URL", err);
+        res.status(500).json({ error: "Failed to render QR code" });
+    }
 });
 
 // Lists groups the linked number has joined, so you can find the target group's id (looks like "xxxxxxxxx@g.us").
